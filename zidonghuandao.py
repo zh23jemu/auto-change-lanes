@@ -1277,6 +1277,7 @@ def lane_change_control(
     min_safe_gap=MIN_CONTROL_SAFE_GAP,
     convergence_tolerance=2.0,
     stable_steps_required=5,
+    max_control_duration=None,
     history_collector=None
 ):
     """
@@ -1313,7 +1314,10 @@ def lane_change_control(
     vehicle_accelerations[front_vehicle_id] = 0.0
     front_reference_speed = vehicle_speeds.get(front_vehicle_id, 30.0)
 
-    total_updates = int(control_duration / update_interval)
+    if max_control_duration is None:
+        max_control_duration = max(control_duration, 20.0)
+    min_required_updates = max(1, int(control_duration / update_interval))
+    total_updates = max(1, int(max_control_duration / update_interval))
     stable_steps = 0
     elapsed_time = 0.0
     next_print_time = 0.0
@@ -1429,7 +1433,10 @@ def lane_change_control(
                 },
             })
 
-        if stable_steps >= stable_steps_required:
+        min_duration_reached = (i + 1) >= min_required_updates
+        target_gap_reached = s1_updated >= target_front_gap and s2_updated >= target_rear_gap
+        safe_gap_reached = s1_updated >= min_safe_gap and s2_updated >= min_safe_gap
+        if min_duration_reached and safe_gap_reached and (stable_steps >= stable_steps_required or target_gap_reached):
             if not should_print:
                 print(f"\n--- 换道控制状态 t={elapsed_time:.2f}s ({i+1}/{total_updates}) ---")
                 print(f"[STATUS] 前车 {front_vehicle_id}: 速度={front_reference_speed:.2f} m/s, 加速度=0.00 m/s^2, 位置={front_pos_updated:.2f} m")
@@ -1444,13 +1451,23 @@ def lane_change_control(
                 print(f"[STATUS] 间距: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
                 print(f"[STATUS] 与目标误差: e1={gap_error_front:.2f} m, e2={gap_error_rear:.2f} m")
                 print(f"[STATUS] 预测下一步: s1_next={control_result['s1_next']:.2f} m, s2_next={control_result['s2_next']:.2f} m, 求解状态={control_result['status']}")
-            print(f"[OK] 连续 {stable_steps_required} 个周期达到目标间距，提前结束换道控制")
+            print(f"[OK] 控制阶段满足安全/目标要求，结束换道控制")
             return True
+
+        if min_duration_reached and not safe_gap_reached and should_print:
+            print(f"[INFO] 已达到计划控制时长，但后续仍需继续调整以满足最小安全间距 {min_safe_gap:.2f} m")
 
         time.sleep(update_interval)
 
-    print("\n===== 换道控制流程完成 =====")
-    return True
+    final_front_gap = vehicle_positions.get(front_vehicle_id, 200.0) - vehicle_positions.get(core_vehicle_id, 150.0)
+    final_rear_gap = vehicle_positions.get(core_vehicle_id, 150.0) - vehicle_positions.get(rear_vehicle_id, 100.0)
+    if final_front_gap >= min_safe_gap and final_rear_gap >= min_safe_gap:
+        print("\n===== 换道控制流程完成（达到安全距离） =====")
+        return True
+
+    print("\n===== 换道控制流程结束（未达到安全距离要求） =====")
+    print(f"[FAIL] 最终间距不足：前车-核心={final_front_gap:.2f} m, 核心-后车={final_rear_gap:.2f} m, 最小安全间距={min_safe_gap:.2f} m")
+    return False
 
 
 

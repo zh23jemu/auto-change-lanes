@@ -26,6 +26,12 @@ MAX_SPEED_MIXED = MAX_SPEED  # 最高车速：与专用车道相同
 # 速度比限制
 SPEED_RATIO_LIMIT = 1.01  # 速度比限制：101%
 
+# 换道控制目标参数
+TARGET_LANE_CHANGE_GAP = 55.0  # 理想前后车间距
+MIN_CONTROL_SAFE_GAP = 45.0    # 控制阶段最小安全间距
+MAX_ACCELERATION = 2.0
+MIN_ACCELERATION = -3.0
+
 # ===================== 状态管理类 =====================
 class VehicleStateManager:
     """
@@ -1130,191 +1136,132 @@ def terminate_communication(v2_id, front_vehicle_id, rear_vehicle_id):
 
 # ===================== 模块5：CLF-CBF-QP最优控制=====================
 def calculate_lane_change_control(
-    s1, delta_v1, s2, delta_v2,
+    s1, s2,
     front_vehicle_id, core_vehicle_id, rear_vehicle_id,
-    v1_default, v2_default, v3_default,
-    v_min, v_max,
-    d_safe_a, d_safe_b,
-    d_max_a, d_max_b,
-    a_min, a_max
+    dt=0.1,
+    target_gap_front=TARGET_LANE_CHANGE_GAP,
+    target_gap_rear=TARGET_LANE_CHANGE_GAP,
+    min_safe_gap=MIN_CONTROL_SAFE_GAP,
+    v2_min=MIN_SPEED_MIXED,
+    v2_max=MAX_SPEED_MIXED,
+    v3_min=MIN_SPEED,
+    v3_max=MAX_SPEED,
+    a2_min=MIN_ACCELERATION,
+    a2_max=MAX_ACCELERATION,
+    a3_min=MIN_ACCELERATION,
+    a3_max=MAX_ACCELERATION
 ):
     """
-    CLF-CBF-QP最优控制
-    :param s1: 专用车道前车与混合车道欲变道车辆的相对距离
-    :param delta_v1: 专用车道前车与混合车道欲变道车辆的相对速度
-    :param s2: 混合车道欲变道车辆与专用车道后车的相对距离
-    :param delta_v2: 混合车道欲变道车辆与专用车道后车的相对速度
-    :param front_vehicle_id: 专用车道前车ID
-    :param core_vehicle_id: 混合车道欲变道车辆（或群组核心车辆）ID
-    :param rear_vehicle_id: 专用车道后车ID
-    :param v1_default: 专用车道上前车的默认速度
-    :param v2_default: 混合车道上面希望变道进入专用车道的那辆车或者群组的默认速度
-    :param v3_default: 对应专用车道上后车的默认车速
-    :param v_min: 最小速度限制
-    :param v_max: 最大速度限制
-    :param d_safe_a: 混合车道欲变道车辆与专用车道前车的动态安全距离
-    :param d_safe_b: 混合车道欲变道车辆与专用车道后车的动态安全距离
-    :param d_max_a: 混合车道欲变道车辆与专用车道前车的最大允许距离
-    :param d_max_b: 混合车道欲变道车辆与专用车道后车的最大允许距离
-    :param a_min: 最小加速度限制
-    :param a_max: 最大加速度限制
+    根据论文中的三车模型构建控制器：
+    1号车（前车）速度恒定；
+    2号车（核心车辆）和3号车（后车）为受控车辆。
+    使用一步预测状态构建QP，避免把目标间距误当成当前时刻硬约束。
     """
+    v1 = vehicle_speeds.get(front_vehicle_id, 30.0)
+    v2 = vehicle_speeds.get(core_vehicle_id, 25.0)
+    v3 = vehicle_speeds.get(rear_vehicle_id, 28.0)
 
-
-    # 使用实时的速度信息
-    global vehicle_speeds, vehicle_positions
-    v1 = vehicle_speeds.get(front_vehicle_id, v1_default)
-    v2 = vehicle_speeds.get(core_vehicle_id, v2_default)
-    v3 = vehicle_speeds.get(rear_vehicle_id, v3_default)
-    
-    print(f"[INFO] 实时速度信息 - 前车：{v1:.2f} m/s，核心车辆：{v2:.2f} m/s，后车：{v3:.2f} m/s")
-    
-    # 计算实时相对距离（前车在上游，位置大；后车在下游，位置小）
-    if front_vehicle_id in vehicle_positions and core_vehicle_id in vehicle_positions:
-        # 专用车道前车与混合车道欲变道车辆的相对距离
-        # 前车在上游，位置大，所以距离应该是前车位置减去核心车辆位置
-        s1 = vehicle_positions[front_vehicle_id] - vehicle_positions[core_vehicle_id]
-        print(f"[INFO] 实时相对距离 s1：{s1:.2f} m")
-    
-    if core_vehicle_id in vehicle_positions and rear_vehicle_id in vehicle_positions:
-        # 混合车道欲变道车辆与专用车道后车的相对距离
-        # 核心车辆在上游，位置大，所以距离应该是核心车辆位置减去后车位置
-        s2 = vehicle_positions[core_vehicle_id] - vehicle_positions[rear_vehicle_id]
-        print(f"[INFO] 实时相对距离 s2：{s2:.2f} m")
-    
-    # 计算实时相对速度
-    delta_v1 = v1 - v2  # 专用车道前车与混合车道欲变道车辆的相对速度
-    delta_v2 = v2 - v3  # 混合车道欲变道车辆与专用车道后车的相对速度
-    print(f"[INFO] 实时相对速度 delta_v1：{delta_v1:.2f} m/s")
-    print(f"[INFO] 实时相对速度 delta_v2：{delta_v2:.2f} m/s")
-    
-    # 动态CLF参数
+    delta_v1 = v1 - v2
+    delta_v2 = v2 - v3
     q1, q2, q3, q4, lam = dynamic_CLF_params(v1, v2, v3)
 
-    # 设置固定的安全距离值
-    d_safe_a = 45.0
-    d_safe_b = 45.0
-    # 设置固定的最大允许距离值
-    d_max_a = 55.0
-    d_max_b = 55.0
-    # 根据专用车道的硬性速度约束设置速度限制
-    v_min = MIN_SPEED
-    v_max = MAX_SPEED
-    # 设置固定的加速度限制
-    a_min = -3.0
-    a_max = 2.0
+    print(f"[INFO] 前车恒速参考：v1={v1:.2f} m/s")
+    print(f"[INFO] 受控车辆速度：v2={v2:.2f} m/s, v3={v3:.2f} m/s")
+    print(f"[INFO] 当前距离：s1={s1:.2f} m, s2={s2:.2f} m")
 
-    # 优化变量
     a2 = cp.Variable()
     a3 = cp.Variable()
-    delta = cp.Variable(nonneg=True)
+    slack_front = cp.Variable(nonneg=True)
+    slack_rear = cp.Variable(nonneg=True)
 
-    # CLF函数与导数
-    V = 0.5 * (q1 * s1 ** 2 + q2 * delta_v1 ** 2 + q3 * s2 ** 2 + q4 * delta_v2 ** 2)
-    dV_dt = (q1 * s1 * delta_v1
-             - q2 * delta_v1 * a2
-             + q3 * s2 * delta_v2
-             + q4 * delta_v2 * (a2 - a3))
-    clf_constraint = dV_dt + lam * V <= delta
+    v2_next = v2 + a2 * dt
+    v3_next = v3 + a3 * dt
+    s1_next = s1 + delta_v1 * dt - 0.5 * a2 * (dt ** 2)
+    s2_next = s2 + delta_v2 * dt + 0.5 * (a2 - a3) * (dt ** 2)
 
-    # ===================== CBF约束=====================
-    gamma_v = 0.3
-    gamma_d = 0.2
-    cbf_constraints = [
-        # 速度约束
-        -a2 + gamma_v * (v_max - v2) >= 0,
-        a2 + gamma_v * (v2 - v_min) >= 0,
-        -a3 + gamma_v * (v_max - v3) >= 0,
-        a3 + gamma_v * (v3 - v_min) >= 0,
-
-        # 最小车距约束（防碰撞）
-        delta_v1 + gamma_d * (s1 - d_safe_a) >= 0,
-        delta_v2 + gamma_d * (s2 - d_safe_b) >= 0,
-
-        # 最大车距约束（防脱离）
-        -delta_v1 + gamma_d * (d_max_a - s1) >= 0,
-        -delta_v2 + gamma_d * (d_max_b - s2) >= 0
+    e1_next = s1_next - target_gap_front
+    e2_next = s2_next - target_gap_rear
+    constraints = [
+        s1_next + slack_front >= min_safe_gap,
+        s2_next + slack_rear >= min_safe_gap,
+        v2_next >= v2_min,
+        v2_next <= v2_max,
+        v3_next >= v3_min,
+        v3_next <= v3_max,
+        a2 >= a2_min,
+        a2 <= a2_max,
+        a3 >= a3_min,
+        a3 <= a3_max
     ]
 
-    # 加速度硬约束
-    acc_constraints = [
-        a2 >= a_min, a2 <= a_max,
-        a3 >= a_min, a3 <= a_max
-    ]
-    
-    # 目标函数
     objective = cp.Minimize(
-        0.5 * (a2 ** 2 + a3 ** 2) +  # 加速度平滑性
-        0.3 * delta ** 2            # CLF约束松弛
+        8.0 * q1 * cp.square(e1_next) +
+        8.0 * q3 * cp.square(e2_next) +
+        1.0 * (cp.square(a2) + cp.square(a3)) +
+        0.5 * cp.square(v2_next - v3_next) +
+        50.0 * (cp.square(slack_front) + cp.square(slack_rear))
     )
-    
-    constraints = [clf_constraint] + cbf_constraints + acc_constraints
-    prob = cp.Problem(objective, constraints)
-    prob.solve(solver=cp.SCS, verbose=False)
 
-    # ===================== QP异常处理（平滑回退策略）=====================
-    if prob.status != 'optimal':
+    prob = cp.Problem(objective, constraints)
+    solved = False
+    for solver in (cp.OSQP, cp.SCS):
+        try:
+            prob.solve(solver=solver, verbose=False)
+        except Exception as exc:
+            print(f"[WARNING] 求解器 {solver} 运行失败：{exc}")
+            continue
+        if prob.status in ("optimal", "optimal_inaccurate"):
+            solved = True
+            break
+
+    if not solved:
         print(f"[WARNING] QP求解失败，状态: {prob.status}，采用平滑回退策略")
-        
-        # 平滑回退策略：根据当前状态计算安全的回退加速度
-        # 原则：保持当前速度或轻微调整，避免急刹车
-        
-        # 获取当前速度
-        v2_current = vehicle_speeds.get(core_vehicle_id, v2_default)
-        v3_current = vehicle_speeds.get(rear_vehicle_id, v3_default)
-        
-        # 策略1：如果距离充足，保持当前速度
-        if s1 > d_safe_a * 1.5 and s2 > d_safe_b * 1.5:
-            # 距离充足，保持当前速度
-            a2_val = 0.0
-            a3_val = 0.0
-            print(f"[INFO] 回退策略：距离充足，保持当前速度")
-        
-        # 策略2：如果前车距离较近，轻微减速
-        elif s1 < d_safe_a * 1.2:
-            # 前车距离较近，轻微减速（-0.5 m/s²）
+        if s2 < min_safe_gap:
+            a2_val = 0.3
+            a3_val = -0.5
+            fallback_reason = "后向安全间距不足，核心车辆轻微加速、后车轻微减速"
+        elif s1 < min_safe_gap:
             a2_val = -0.5
             a3_val = 0.0
-            print(f"[INFO] 回退策略：前车距离较近，轻微减速")
-        
-        # 策略3：如果后车距离较近，轻微加速
-        elif s2 < d_safe_b * 1.2:
-            # 后车距离较近，轻微加速（+0.5 m/s²）
-            a2_val = 0.5
-            a3_val = 0.0
-            print(f"[INFO] 回退策略：后车距离较近，轻微加速")
-        
-        # 策略4：如果相对速度较大，适当调整
-        elif abs(delta_v1) > 5.0:
-            # 相对速度较大，轻微调整
-            a2_val = -0.3 if delta_v1 > 0 else 0.3
-            a3_val = 0.0
-            print(f"[INFO] 回退策略：相对速度较大，适当调整")
-        
-        # 默认策略：保持当前速度
+            fallback_reason = "前向安全间距不足，核心车辆轻微减速"
+        elif s1 > target_gap_front and s2 < target_gap_rear:
+            a2_val = 0.2
+            a3_val = -0.2
+            fallback_reason = "前距偏大且后距偏小，收紧队形"
         else:
             a2_val = 0.0
             a3_val = 0.0
-            print(f"[INFO] 回退策略：默认保持当前速度")
-        
-        # 确保加速度在合理范围内
-        a2_val = max(a_min * 0.5, min(a_max * 0.5, a2_val))
-        a3_val = max(a_min * 0.5, min(a_max * 0.5, a3_val))
-        
-        delta_val = 999.0
-        
-        print(f"[INFO] 平滑回退加速度：a2={a2_val:.2f} m/s^2, a3={a3_val:.2f} m/s^2")
+            fallback_reason = "保持当前状态"
+
+        a2_val = max(a2_min, min(a2_max, a2_val))
+        a3_val = max(a3_min, min(a3_max, a3_val))
+        s1_next_val = s1 + delta_v1 * dt - 0.5 * a2_val * (dt ** 2)
+        s2_next_val = s2 + delta_v2 * dt + 0.5 * (a2_val - a3_val) * (dt ** 2)
+        objective_value = None
+        print(f"[INFO] 回退策略：{fallback_reason}")
     else:
         a2_val = float(a2.value) if a2.value is not None else 0.0
         a3_val = float(a3.value) if a3.value is not None else 0.0
-        delta_val = float(delta.value) if delta.value is not None else 999.0
+        s1_next_val = float(s1_next.value) if s1_next.value is not None else s1
+        s2_next_val = float(s2_next.value) if s2_next.value is not None else s2
+        objective_value = float(prob.value) if prob.value is not None else None
 
     return {
         "a2": round(a2_val, 3),
         "a3": round(a3_val, 3),
-        "delta": round(delta_val, 3),
-        "q1": q1, "q2": q2, "q3": q3, "q4": q4, "lam": lam,
-        "status": prob.status
+        "s1_next": round(s1_next_val, 3),
+        "s2_next": round(s2_next_val, 3),
+        "delta_v1": round(delta_v1, 3),
+        "delta_v2": round(delta_v2, 3),
+        "q1": q1,
+        "q2": q2,
+        "q3": q3,
+        "q4": q4,
+        "lam": lam,
+        "slack_front": round(float(slack_front.value), 3) if slack_front.value is not None else None,
+        "slack_rear": round(float(slack_rear.value), 3) if slack_rear.value is not None else None,
+        "status": prob.status,
+        "objective_value": objective_value
     }
 
 # ===================== 模块6：换道控制流程=====================
@@ -1323,7 +1270,13 @@ def lane_change_control(
     front_vehicle_id, core_vehicle_id, rear_vehicle_id,
     group_vehicles=None,
     control_duration=10.0,  # 换道控制持续时间（秒）
-    update_interval=0.1     # 状态更新间隔（秒）
+    update_interval=0.1,    # 状态更新间隔（秒）
+    print_interval=1.0,     # 日志打印间隔（秒）
+    target_front_gap=TARGET_LANE_CHANGE_GAP,
+    target_rear_gap=TARGET_LANE_CHANGE_GAP,
+    min_safe_gap=MIN_CONTROL_SAFE_GAP,
+    convergence_tolerance=2.0,
+    stable_steps_required=5
 ):
     """
     执行正式的换道控制流程
@@ -1335,115 +1288,109 @@ def lane_change_control(
     :param update_interval: 状态更新间隔
     """
     print("\n===== 开始执行换道控制流程 =====")
-    
-    # 初始化群组信息
-    if group_vehicles is None:
-        group_vehicles = [core_vehicle_id]
-    
-    # 计算总更新次数
+
+    if group_vehicles and len(group_vehicles) > 1:
+        print(f"[WARN] 控制阶段仅对核心车辆 {core_vehicle_id} 与后车 {rear_vehicle_id} 施加控制，其余群组车辆保持原状态")
+
+    ensure_vehicle_in_dicts(front_vehicle_id, default_speed=30.0, default_position=200.0)
+    ensure_vehicle_in_dicts(core_vehicle_id, default_speed=25.0, default_position=150.0)
+    ensure_vehicle_in_dicts(rear_vehicle_id, default_speed=28.0, default_position=100.0)
+
+    vehicle_accelerations[front_vehicle_id] = 0.0
+    front_reference_speed = vehicle_speeds.get(front_vehicle_id, 30.0)
+
     total_updates = int(control_duration / update_interval)
-    
+    stable_steps = 0
+    elapsed_time = 0.0
+    next_print_time = 0.0
+
     for i in range(total_updates):
-        print(f"\n--- 换道控制更新 {i+1}/{total_updates} ---")
-        
-        # 获取实时位置
-        front_pos = vehicle_positions.get(front_vehicle_id, 100.0)
+        front_pos = vehicle_positions.get(front_vehicle_id, 200.0)
         core_pos = vehicle_positions.get(core_vehicle_id, 150.0)
-        rear_pos = vehicle_positions.get(rear_vehicle_id, 200.0)
-        
-        # 计算相对距离（前车在上游，位置大；后车在下游，位置小）
-        # 前车在上游，位置大，所以距离应该是前车位置减去核心车辆位置
-        s1 = front_pos - core_pos  # 前车到核心车辆的距离
-        # 核心车辆在上游，位置大，所以距离应该是核心车辆位置减去后车位置
-        s2 = core_pos - rear_pos  # 核心车辆到后车的距离
-        
-        # 获取实时速度
-        v1 = vehicle_speeds.get(front_vehicle_id, 30.0)
-        v2 = vehicle_speeds.get(core_vehicle_id, 25.0)
-        v3 = vehicle_speeds.get(rear_vehicle_id, 28.0)
-        
-        # 计算相对速度
-        delta_v1 = v1 - v2  # 前车与核心车辆的相对速度
-        delta_v2 = v2 - v3  # 核心车辆与后车的相对速度
-        
-        # 执行CLF-CBF-QP最优控制
+        rear_pos = vehicle_positions.get(rear_vehicle_id, 100.0)
+
+        s1 = front_pos - core_pos
+        s2 = core_pos - rear_pos
+        if front_pos <= core_pos or core_pos <= rear_pos:
+            print(f"[ERROR] 初始位置顺序错误：front={front_pos:.2f}, core={core_pos:.2f}, rear={rear_pos:.2f}")
+            return False
+
         control_result = calculate_lane_change_control(
-            s1, delta_v1, s2, delta_v2,
+            s1, s2,
             front_vehicle_id, core_vehicle_id, rear_vehicle_id,
-            v1, v2, v3,  # 默认速度值，会被实时速度覆盖
-            27.78, 33.33,  # 速度限制，会被专用车道硬性约束覆盖
-            45.0, 45.0,  # 安全距离，会被固定值覆盖
-            55.0, 55.0,  # 最大允许距离，会被固定值覆盖
-            -3.0, 2.0    # 加速度限制，会被固定值覆盖
+            dt=update_interval,
+            target_gap_front=target_front_gap,
+            target_gap_rear=target_rear_gap,
+            min_safe_gap=min_safe_gap
         )
-        
-        # 应用控制结果
+
         a2 = control_result["a2"]
         a3 = control_result["a3"]
-        
-        # 确保车辆存在于字典中
-        ensure_vehicle_in_dicts(core_vehicle_id, default_speed=25.0, default_position=150.0)
-        ensure_vehicle_in_dicts(rear_vehicle_id, default_speed=28.0, default_position=100.0)
-        
-        # 更新核心车辆加速度
+
         vehicle_accelerations[core_vehicle_id] = a2
-        # 更新后车加速度
         vehicle_accelerations[rear_vehicle_id] = a3
-        
-        # 更新核心车辆速度
+        vehicle_accelerations[front_vehicle_id] = 0.0
+
         current_v2 = vehicle_speeds.get(core_vehicle_id, 25.0)
         new_v2 = current_v2 + a2 * update_interval
-        # 确保速度在合理范围内
-        new_v2 = max(22.22, min(33.33, new_v2))
+        new_v2 = max(MIN_SPEED_MIXED, min(MAX_SPEED_MIXED, new_v2))
         vehicle_speeds[core_vehicle_id] = new_v2
-        
-        # 更新后车速度
+
         current_v3 = vehicle_speeds.get(rear_vehicle_id, 28.0)
         new_v3 = current_v3 + a3 * update_interval
-        # 确保速度在合理范围内
-        new_v3 = max(27.78, min(33.33, new_v3))
+        new_v3 = max(MIN_SPEED, min(MAX_SPEED, new_v3))
         vehicle_speeds[rear_vehicle_id] = new_v3
-        
-        # 更新群组内其他车辆速度（如果是群组）
-        if len(group_vehicles) > 1:
-            for vehicle_id in group_vehicles:
-                if vehicle_id != core_vehicle_id:
-                    # 确保车辆存在于字典中
-                    ensure_vehicle_in_dicts(vehicle_id, default_speed=new_v2, default_acceleration=a2)
-                    # 群组内车辆速度跟随核心车辆
-                    vehicle_speeds[vehicle_id] = new_v2
-                    vehicle_accelerations[vehicle_id] = a2
-        
-        # 更新车辆位置（使用新的速度值，时间同步更新）
-        vehicles_to_update = [front_vehicle_id, core_vehicle_id, rear_vehicle_id] + group_vehicles
-        update_multiple_vehicles_positions(vehicles_to_update, update_interval)
-        
-        # 获取更新后的位置
+        vehicle_speeds[front_vehicle_id] = front_reference_speed
+
+        update_multiple_vehicles_positions([front_vehicle_id, core_vehicle_id, rear_vehicle_id], update_interval)
+
         front_pos_updated = vehicle_positions.get(front_vehicle_id, 200.0)
         core_pos_updated = vehicle_positions.get(core_vehicle_id, 150.0)
         rear_pos_updated = vehicle_positions.get(rear_vehicle_id, 100.0)
-        
-        # 计算更新后的相对距离（根据坐标系：前车ID小，位置值大）
-        s1_updated = front_pos_updated - core_pos_updated  # 前车到核心车辆的距离（应为正值）
-        s2_updated = core_pos_updated - rear_pos_updated  # 核心车辆到后车的距离（应为正值）
-        
-        # 检查距离是否为负值（位置关系错误）
+
+        s1_updated = front_pos_updated - core_pos_updated
+        s2_updated = core_pos_updated - rear_pos_updated
+
         if s1_updated < 0:
             print(f"[WARNING] 位置关系异常：核心车辆位置({core_pos_updated:.2f}m) > 前车位置({front_pos_updated:.2f}m)")
         if s2_updated < 0:
             print(f"[WARNING] 位置关系异常：后车位置({rear_pos_updated:.2f}m) > 核心车辆位置({core_pos_updated:.2f}m)")
-        
-        # 打印当前状态
-        print(f"[STATUS] 前车 {front_vehicle_id}: 速度={vehicle_speeds.get(front_vehicle_id, 30.0):.2f} m/s, 位置={front_pos_updated:.2f} m")
-        print(f"[STATUS] 核心车辆 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
-        print(f"[STATUS] 后车 {rear_vehicle_id}: 速度={new_v3:.2f} m/s, 加速度={a3:.2f} m/s^2, 位置={rear_pos_updated:.2f} m")
-        print(f"[STATUS] 相对距离: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
-        print(f"[STATUS] 相对速度: 前车-核心={delta_v1:.2f} m/s, 核心-后车={delta_v2:.2f} m/s")
-        
-        # 等待下一次更新
-        import time
+
+        gap_error_front = s1_updated - target_front_gap
+        gap_error_rear = s2_updated - target_rear_gap
+        if abs(gap_error_front) <= convergence_tolerance and abs(gap_error_rear) <= convergence_tolerance:
+            stable_steps += 1
+        else:
+            stable_steps = 0
+
+        should_print = elapsed_time + update_interval >= next_print_time - 1e-9
+        if should_print:
+            log_time = elapsed_time + update_interval
+            print(f"\n--- 换道控制状态 t={log_time:.2f}s ({i+1}/{total_updates}) ---")
+            print(f"[STATUS] 前车 {front_vehicle_id}: 速度={front_reference_speed:.2f} m/s, 加速度=0.00 m/s^2, 位置={front_pos_updated:.2f} m")
+            print(f"[STATUS] 核心车辆 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
+            print(f"[STATUS] 后车 {rear_vehicle_id}: 速度={new_v3:.2f} m/s, 加速度={a3:.2f} m/s^2, 位置={rear_pos_updated:.2f} m")
+            print(f"[STATUS] 间距: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
+            print(f"[STATUS] 与目标误差: e1={gap_error_front:.2f} m, e2={gap_error_rear:.2f} m")
+            print(f"[STATUS] 预测下一步: s1_next={control_result['s1_next']:.2f} m, s2_next={control_result['s2_next']:.2f} m, 求解状态={control_result['status']}")
+            next_print_time += max(print_interval, update_interval)
+
+        elapsed_time += update_interval
+
+        if stable_steps >= stable_steps_required:
+            if not should_print:
+                print(f"\n--- 换道控制状态 t={elapsed_time:.2f}s ({i+1}/{total_updates}) ---")
+                print(f"[STATUS] 前车 {front_vehicle_id}: 速度={front_reference_speed:.2f} m/s, 加速度=0.00 m/s^2, 位置={front_pos_updated:.2f} m")
+                print(f"[STATUS] 核心车辆 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
+                print(f"[STATUS] 后车 {rear_vehicle_id}: 速度={new_v3:.2f} m/s, 加速度={a3:.2f} m/s^2, 位置={rear_pos_updated:.2f} m")
+                print(f"[STATUS] 间距: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
+                print(f"[STATUS] 与目标误差: e1={gap_error_front:.2f} m, e2={gap_error_rear:.2f} m")
+                print(f"[STATUS] 预测下一步: s1_next={control_result['s1_next']:.2f} m, s2_next={control_result['s2_next']:.2f} m, 求解状态={control_result['status']}")
+            print(f"[OK] 连续 {stable_steps_required} 个周期达到目标间距，提前结束换道控制")
+            return True
+
         time.sleep(update_interval)
-    
+
     print("\n===== 换道控制流程完成 =====")
     return True
 

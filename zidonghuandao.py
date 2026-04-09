@@ -1276,7 +1276,8 @@ def lane_change_control(
     target_rear_gap=TARGET_LANE_CHANGE_GAP,
     min_safe_gap=MIN_CONTROL_SAFE_GAP,
     convergence_tolerance=2.0,
-    stable_steps_required=5
+    stable_steps_required=5,
+    history_collector=None
 ):
     """
     执行正式的换道控制流程
@@ -1289,12 +1290,25 @@ def lane_change_control(
     """
     print("\n===== 开始执行换道控制流程 =====")
 
-    if group_vehicles and len(group_vehicles) > 1:
-        print(f"[WARN] 控制阶段仅对核心车辆 {core_vehicle_id} 与后车 {rear_vehicle_id} 施加控制，其余群组车辆保持原状态")
+    if group_vehicles is None:
+        group_vehicles = [core_vehicle_id]
+    elif core_vehicle_id not in group_vehicles:
+        group_vehicles = [core_vehicle_id] + list(group_vehicles)
+
+    follower_group = [vehicle_id for vehicle_id in group_vehicles if vehicle_id != core_vehicle_id]
+    if follower_group:
+        print(f"[GROUP] 控制阶段仅控制核心车辆 {core_vehicle_id}，并将控制结果同步给群组车辆 {follower_group}")
 
     ensure_vehicle_in_dicts(front_vehicle_id, default_speed=30.0, default_position=200.0)
     ensure_vehicle_in_dicts(core_vehicle_id, default_speed=25.0, default_position=150.0)
     ensure_vehicle_in_dicts(rear_vehicle_id, default_speed=28.0, default_position=100.0)
+    for vehicle_id in follower_group:
+        ensure_vehicle_in_dicts(
+            vehicle_id,
+            default_speed=vehicle_speeds.get(core_vehicle_id, 25.0),
+            default_position=vehicle_positions.get(core_vehicle_id, 150.0),
+            default_acceleration=vehicle_accelerations.get(core_vehicle_id, 0.0)
+        )
 
     vehicle_accelerations[front_vehicle_id] = 0.0
     front_reference_speed = vehicle_speeds.get(front_vehicle_id, 30.0)
@@ -1335,6 +1349,9 @@ def lane_change_control(
         new_v2 = current_v2 + a2 * update_interval
         new_v2 = max(MIN_SPEED_MIXED, min(MAX_SPEED_MIXED, new_v2))
         vehicle_speeds[core_vehicle_id] = new_v2
+        for vehicle_id in follower_group:
+            vehicle_speeds[vehicle_id] = new_v2
+            vehicle_accelerations[vehicle_id] = a2
 
         current_v3 = vehicle_speeds.get(rear_vehicle_id, 28.0)
         new_v3 = current_v3 + a3 * update_interval
@@ -1342,7 +1359,8 @@ def lane_change_control(
         vehicle_speeds[rear_vehicle_id] = new_v3
         vehicle_speeds[front_vehicle_id] = front_reference_speed
 
-        update_multiple_vehicles_positions([front_vehicle_id, core_vehicle_id, rear_vehicle_id], update_interval)
+        vehicles_to_update = [front_vehicle_id, core_vehicle_id, rear_vehicle_id] + follower_group
+        update_multiple_vehicles_positions(vehicles_to_update, update_interval)
 
         front_pos_updated = vehicle_positions.get(front_vehicle_id, 200.0)
         core_pos_updated = vehicle_positions.get(core_vehicle_id, 150.0)
@@ -1368,8 +1386,14 @@ def lane_change_control(
             log_time = elapsed_time + update_interval
             print(f"\n--- 换道控制状态 t={log_time:.2f}s ({i+1}/{total_updates}) ---")
             print(f"[STATUS] 前车 {front_vehicle_id}: 速度={front_reference_speed:.2f} m/s, 加速度=0.00 m/s^2, 位置={front_pos_updated:.2f} m")
-            print(f"[STATUS] 核心车辆 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
+            print(f"[STATUS] 核心车控制结果 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
             print(f"[STATUS] 后车 {rear_vehicle_id}: 速度={new_v3:.2f} m/s, 加速度={a3:.2f} m/s^2, 位置={rear_pos_updated:.2f} m")
+            if follower_group:
+                follower_status = ", ".join(
+                    f"{vehicle_id}(v={vehicle_speeds.get(vehicle_id, new_v2):.2f}, a={vehicle_accelerations.get(vehicle_id, a2):.2f}, x={vehicle_positions.get(vehicle_id, core_pos_updated):.2f})"
+                    for vehicle_id in follower_group
+                )
+                print(f"[STATUS] 群组同步结果: {follower_status}")
             print(f"[STATUS] 间距: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
             print(f"[STATUS] 与目标误差: e1={gap_error_front:.2f} m, e2={gap_error_rear:.2f} m")
             print(f"[STATUS] 预测下一步: s1_next={control_result['s1_next']:.2f} m, s2_next={control_result['s2_next']:.2f} m, 求解状态={control_result['status']}")
@@ -1377,12 +1401,46 @@ def lane_change_control(
 
         elapsed_time += update_interval
 
+        if history_collector is not None:
+            history_collector.append({
+                "time": round(elapsed_time, 6),
+                "front_vehicle_id": front_vehicle_id,
+                "core_vehicle_id": core_vehicle_id,
+                "rear_vehicle_id": rear_vehicle_id,
+                "follower_group": follower_group.copy(),
+                "front_speed": front_reference_speed,
+                "front_acceleration": 0.0,
+                "front_position": front_pos_updated,
+                "core_speed": new_v2,
+                "core_acceleration": a2,
+                "core_position": core_pos_updated,
+                "rear_speed": new_v3,
+                "rear_acceleration": a3,
+                "rear_position": rear_pos_updated,
+                "s1": s1_updated,
+                "s2": s2_updated,
+                "followers": {
+                    vehicle_id: {
+                        "speed": vehicle_speeds.get(vehicle_id, new_v2),
+                        "acceleration": vehicle_accelerations.get(vehicle_id, a2),
+                        "position": vehicle_positions.get(vehicle_id, core_pos_updated),
+                    }
+                    for vehicle_id in follower_group
+                },
+            })
+
         if stable_steps >= stable_steps_required:
             if not should_print:
                 print(f"\n--- 换道控制状态 t={elapsed_time:.2f}s ({i+1}/{total_updates}) ---")
                 print(f"[STATUS] 前车 {front_vehicle_id}: 速度={front_reference_speed:.2f} m/s, 加速度=0.00 m/s^2, 位置={front_pos_updated:.2f} m")
-                print(f"[STATUS] 核心车辆 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
+                print(f"[STATUS] 核心车控制结果 {core_vehicle_id}: 速度={new_v2:.2f} m/s, 加速度={a2:.2f} m/s^2, 位置={core_pos_updated:.2f} m")
                 print(f"[STATUS] 后车 {rear_vehicle_id}: 速度={new_v3:.2f} m/s, 加速度={a3:.2f} m/s^2, 位置={rear_pos_updated:.2f} m")
+                if follower_group:
+                    follower_status = ", ".join(
+                        f"{vehicle_id}(v={vehicle_speeds.get(vehicle_id, new_v2):.2f}, a={vehicle_accelerations.get(vehicle_id, a2):.2f}, x={vehicle_positions.get(vehicle_id, core_pos_updated):.2f})"
+                        for vehicle_id in follower_group
+                    )
+                    print(f"[STATUS] 群组同步结果: {follower_status}")
                 print(f"[STATUS] 间距: 前车-核心={s1_updated:.2f} m, 核心-后车={s2_updated:.2f} m")
                 print(f"[STATUS] 与目标误差: e1={gap_error_front:.2f} m, e2={gap_error_rear:.2f} m")
                 print(f"[STATUS] 预测下一步: s1_next={control_result['s1_next']:.2f} m, s2_next={control_result['s2_next']:.2f} m, 求解状态={control_result['status']}")
